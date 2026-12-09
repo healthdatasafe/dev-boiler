@@ -51,7 +51,7 @@ let configInitCalledWithName = null;
 
 function init (options, fullyLoadedCallback) {
   if (configInitCalledWithName) {
-    logger.warn('Skipping initalization! boiler is already initialized with appName: ' + configInitCalledWithName);
+    logger.debug('Skipping initialization: boiler is already initialized with appName: ' + configInitCalledWithName);
     return boiler;
   }
 
