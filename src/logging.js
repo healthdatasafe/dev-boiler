@@ -245,7 +245,7 @@ class Logger {
  */
 function getLogger (name) {
   if (!rootLogger) {
-    throw new Error('Initalize boiler before using logger');
+    throw new Error('Initialize boiler before using logger');
   }
   if (!name) {
     return rootLogger;
