@@ -1,6 +1,6 @@
 {
   "name": "dev-boiler",
-  "version": "1.2.10",
+  "version": "1.2.11",
   "private": true,
   "description": "HDS fork of @pryv/boiler (upstream: pryv/pryv-boiler). Published as `dev-boiler`, NOT under the upstream name: the fork adds PHI/secret redaction via dev-newrelic-scrub in the logger, and an identical import specifier made it impossible to tell at a call site which implementation was loaded.",
   "keywords": [
@@ -30,7 +30,6 @@
     "dev-newrelic-scrub": "github:healthdatasafe/dev-newrelic-scrub",
     "js-yaml": "^4.1.0",
     "nconf": "^0.12.0",
-    "object-hash": "^2.2.0",
     "winston": "^3.9.0",
     "winston-daily-rotate-file": "^4.7.1"
   },

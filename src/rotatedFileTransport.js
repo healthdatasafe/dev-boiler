@@ -6,7 +6,6 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const { pipeline } = require('stream');
-const hash = require('object-hash');
 const winston = require('winston');
 require('winston-daily-rotate-file');
 
@@ -26,8 +25,16 @@ require('winston-daily-rotate-file');
  *    is never seen half-written; the plain file is removed only after that;
  *  - errors are reported through `onError`, never thrown.
  * Lines themselves are safe: each process appends whole lines with O_APPEND.
+ *
+ * Retention does not rely on the audit file of file-stream-rotator: every process
+ * rewrites it in place, so a torn write leaves a process with no retention for its
+ * lifetime, and its former name (a hash of the options, level included) changed with
+ * the configuration and orphaned every file it tracked. At start and at each new
+ * period, the log folder is swept: dated files older than the retention are deleted
+ * whatever any audit file says (see `sweepLogFolder`).
  */
 const DEFAULT_ARCHIVE_DELAY_MS = 5000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
  * @param {Object} options
@@ -42,33 +49,27 @@ const DEFAULT_ARCHIVE_DELAY_MS = 5000;
 function createRotatedFileTransport (options) {
   const archiveDelayMs = options.archiveDelayMs ?? DEFAULT_ARCHIVE_DELAY_MS;
   const onError = options.onError || defaultOnError;
-  const transportOptions = {
+  const datePattern = options.datePattern || 'YYYY-MM-DD';
+  const transport = new winston.transports.DailyRotateFile({
     filename: options.filename + '.%DATE%',
-    datePattern: options.datePattern || 'YYYY-MM-DD',
-    zippedArchive: true,
+    datePattern,
+    zippedArchive: false,
     level: options.level,
     maxFiles: options.maxFiles || null,
-    format: options.format
-  };
-  // Keep the audit (retention) file dev-boiler 1.2.8 used: winston-daily-rotate-file
-  // names it after a hash of its options, so dropping `zippedArchive` from them would
-  // orphan the existing audit and the files it tracks would never be deleted.
-  const auditFile = path.join(path.dirname(transportOptions.filename), '.' + hash(transportOptions) + '-audit.json');
-  const transport = new winston.transports.DailyRotateFile({ ...transportOptions, zippedArchive: false, auditFile });
-
-  const schedule = (files) => {
-    setTimeout(() => {
-      for (const file of files) archiveFile(file, onError);
-    }, archiveDelayMs).unref();
-  };
-  transport.on('rotate', (oldFile) => schedule([oldFile]));
-  // At start, also archive past files left plain (a process that exited before its
-  // archive delay, or a restart across midnight).
-  transport.once('new', (currentFile) => {
-    const audit = transport.logStream.auditLog;
-    if (!audit || !audit.files) return;
-    schedule(audit.files.map((f) => f.name).filter((name) => name !== currentFile));
+    format: options.format,
+    auditFile: auditFilePath(options.filename)
   });
+  const days = retentionDays(options.maxFiles);
+
+  // Sweep, then archive the past files still plain (yesterday's at a rotation, or
+  // any left by a process that exited before its archive delay).
+  transport.on('new', (currentFile) => {
+    setTimeout(() => {
+      const past = sweepLogFolder({ filename: options.filename, datePattern, days, currentFile, onError });
+      for (const file of past) archiveFile(file, onError);
+    }, archiveDelayMs).unref();
+  });
+  transport.once('new', () => removeLegacyAudits(options.filename, datePattern, onError));
   // Retention removed the plain file (if any): remove its archive too.
   transport.on('logRemoved', (name) => {
     unlinkQuiet(name + '.gz', onError);
@@ -77,6 +78,114 @@ function createRotatedFileTransport (options) {
   // An unhandled 'error' on the rotating stream would crash the process.
   transport.logStream.on('error', (err) => onError(err, 'log file stream'));
   return transport;
+}
+
+/**
+ * The audit file is named after the log file only, so a change of level or of any
+ * other option keeps it: `<dir>/.<base>-audit.json`.
+ */
+function auditFilePath (filename) {
+  return path.join(path.dirname(filename), '.' + path.basename(filename) + '-audit.json');
+}
+
+/** '30d' → 30; a count of files or nothing → null (no sweep). */
+function retentionDays (maxFiles) {
+  const match = /^(\d+)d$/.exec(String(maxFiles || ''));
+  const days = match ? Number(match[1]) : 0;
+  return days > 0 ? days : null;
+}
+
+const DATE_TOKENS = ['YYYY', 'MM', 'DD', 'HH', 'mm', 'ss'];
+
+/**
+ * Matcher for `<base>.<date>`, `<base>.<date>.gz` and `<base>.<date>.gz.tmp`, for a
+ * moment date pattern made of YYYY MM DD HH mm ss and separators. Returns null for
+ * any other pattern: such a folder is not swept.
+ * The matcher returns `{ time, suffix }` (start of the period, local time) or null.
+ */
+function datedFileMatcher (base, datePattern) {
+  const parts = datePattern.match(/YYYY|MM|DD|HH|mm|ss|[^A-Za-z[\]]/g);
+  if (!parts || parts.join('') !== datePattern) return null;
+  const fields = parts.filter((part) => DATE_TOKENS.includes(part));
+  const source = parts.map((part) => DATE_TOKENS.includes(part) ? `(\\d{${part.length}})` : escapeRegExp(part)).join('');
+  const regexp = new RegExp('^' + escapeRegExp(base) + '\\.' + source + '(\\.gz|\\.gz\\.tmp)?$');
+  return (name) => {
+    const match = regexp.exec(name);
+    if (!match) return null;
+    const v = { YYYY: 1970, MM: 1, DD: 1, HH: 0, mm: 0, ss: 0 };
+    fields.forEach((field, i) => { v[field] = Number(match[i + 1]); });
+    return {
+      time: new Date(v.YYYY, v.MM - 1, v.DD, v.HH, v.mm, v.ss).getTime(),
+      suffix: match[fields.length + 1] || ''
+    };
+  };
+}
+
+/**
+ * In the folder of `filename`, delete the dated files (`<base>.<date>`, `.gz`,
+ * `.gz.tmp`) whose period started more than `days` days ago, whatever any audit file
+ * says, and the archive locks (`.gz.tmp`) untouched for a day. Never touches
+ * `currentFile` nor any name that is not a dated file of `filename`.
+ * Safe from several processes at once (a file a sibling removed first is skipped);
+ * never throws.
+ * @returns {string[]} past plain files kept, older than `currentFile` (to archive)
+ */
+function sweepLogFolder ({ filename, datePattern = 'YYYY-MM-DD', days, currentFile, now = Date.now(), onError = defaultOnError }) {
+  try {
+    const match = datedFileMatcher(path.basename(filename), datePattern);
+    if (!match) return [];
+    const dir = path.dirname(filename);
+    const current = currentFile ? path.basename(currentFile) : null;
+    const currentTime = current ? match(current)?.time : null;
+    const expiredBefore = days ? now - days * DAY_MS : -Infinity;
+    const past = [];
+    for (const name of readdirQuiet(dir, onError)) {
+      if (name === current) continue;
+      const dated = match(name);
+      if (!dated) continue;
+      const file = path.join(dir, name);
+      if (dated.time < expiredBefore) {
+        unlinkQuiet(file, onError);
+      } else if (dated.suffix === '.gz.tmp') {
+        if (modifiedBefore(file, now - DAY_MS)) unlinkQuiet(file, onError);
+      } else if (dated.suffix === '' && currentTime != null && dated.time < currentTime) {
+        past.push(file);
+      }
+    }
+    return past;
+  } catch (err) {
+    onError(err, 'sweep ' + filename);
+    return [];
+  }
+}
+
+/**
+ * Remove the audit files dev-boiler <= 1.2.10 named after a hash of the transport
+ * options (`.<sha1>-audit.json`), when every file they track is a dated file of
+ * `filename`. One that cannot be read is left alone: it may not be ours.
+ */
+function removeLegacyAudits (filename, datePattern, onError) {
+  try {
+    const match = datedFileMatcher(path.basename(filename), datePattern);
+    if (!match) return;
+    const dir = path.dirname(filename);
+    for (const name of readdirQuiet(dir, onError)) {
+      if (!/^\.[0-9a-f]{40}-audit\.json$/.test(name)) continue;
+      const file = path.join(dir, name);
+      let audit;
+      try {
+        audit = JSON.parse(fs.readFileSync(file, 'utf8'));
+      } catch (err) {
+        continue;
+      }
+      const files = Array.isArray(audit?.files) ? audit.files : [];
+      if (files.length > 0 && files.every((f) => typeof f?.name === 'string' && match(path.basename(f.name)))) {
+        unlinkQuiet(file, onError);
+      }
+    }
+  } catch (err) {
+    onError(err, 'remove legacy audit files of ' + filename);
+  }
 }
 
 /**
@@ -118,6 +227,23 @@ function archiveFile (file, onError, done = () => {}) {
   });
 }
 
+function readdirQuiet (dir, onError) {
+  try {
+    return fs.readdirSync(dir);
+  } catch (err) {
+    if (err.code !== 'ENOENT') onError(err, 'list ' + dir);
+    return [];
+  }
+}
+
+function modifiedBefore (file, time) {
+  try {
+    return fs.statSync(file).mtimeMs < time;
+  } catch (err) {
+    return false;
+  }
+}
+
 function unlinkQuiet (file, onError) {
   try {
     fs.unlinkSync(file);
@@ -126,8 +252,12 @@ function unlinkQuiet (file, onError) {
   }
 }
 
+function escapeRegExp (s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function defaultOnError (err, what) {
   console.error('[dev-boiler] log rotation, ' + what + ':', err.message);
 }
 
-module.exports = { createRotatedFileTransport, archiveFile, DEFAULT_ARCHIVE_DELAY_MS };
+module.exports = { createRotatedFileTransport, archiveFile, sweepLogFolder, auditFilePath, DEFAULT_ARCHIVE_DELAY_MS };
