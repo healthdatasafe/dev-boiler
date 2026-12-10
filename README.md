@@ -189,6 +189,8 @@ logs: {
 
 Several processes may write the same rotated file (a cluster primary and its workers): each appends whole lines, and yesterday's file is gzipped by exactly one of them, a few seconds after the day changes, under a lock file (`<file>.gz.tmp`). A rotation error is printed to stderr, never thrown.
 
+Retention (`days`) is enforced by a sweep of the log folder at start and at each new day: every `<path>.YYYY-MM-DD` file (plain, `.gz`, or a `.gz.tmp` lock) older than `days` is deleted, whatever the audit file (`.<file name>-audit.json`) says. Files not named after the rotation pattern (e.g. an undated `application.log` from a non-rotated setup) are never touched.
+
 ## TODO
 
 - Make config an eventEmitter ? // to track when read or if config changes

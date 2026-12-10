@@ -5,9 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const zlib = require('zlib');
-const winston = require('winston');
-require('winston-daily-rotate-file');
-const { createRotatedFileTransport, archiveFile } = require('../src/rotatedFileTransport');
+const { createRotatedFileTransport, archiveFile, sweepLogFolder, auditFilePath } = require('../src/rotatedFileTransport');
 
 // A lib-bridge-js app runs a cluster primary and workers, each with its own
 // transport on the same daily file. With winston-daily-rotate-file's zippedArchive
@@ -82,42 +80,132 @@ test('concurrent archiveFile() calls on one file: one valid archive, nothing lef
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('keeps the audit (retention) file of dev-boiler 1.2.8', async () => {
+// Retention used to rest on file-stream-rotator's audit file only: named after a hash
+// of the options (a level change orphaned every tracked file), and rewritten in place
+// by every process (a torn write left a process without retention). The folder sweep
+// enforces it whatever the audit says.
+
+const ymd = (d) => [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-');
+
+function touch (file, mtime) {
+  fs.writeFileSync(file, 'x\n');
+  if (mtime) fs.utimesSync(file, mtime / 1000, mtime / 1000);
+}
+
+test('sweep deletes only the expired dated files, never the current one nor other names', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'boiler-sweep-'));
+  const filename = path.join(dir, 'application.log');
+  const now = new Date(2026, 11, 10, 12).getTime();
+  const hour = 60 * 60 * 1000;
+  const kept = [
+    'application.log.2026-12-10', // current
+    'application.log.2026-12-09', // yesterday, plain: returned to archive
+    'application.log.2026-12-08.gz',
+    'application.log.2026-11-11.gz', // 29.5 days
+    'application.log.2026-12-06.gz.tmp', // archive lock in use
+    'application.log', 'application1.log', 'application2.log', 'application.log.1', // undated (size-rotated)
+    'other.log.2000-01-01', 'application.log.2000-01-01.bak', 'application.logx.2000-01-01',
+    '.application.log-audit.json', '.2f5ff3169d8290098f87050ef0b21dc737d2244d-audit.json'
+  ];
+  const deleted = [
+    'application.log.2026-11-10.gz', // 30.5 days
+    'application.log.2026-10-01',
+    'application.log.2026-10-02.gz.tmp',
+    'application.log.2026-12-07.gz.tmp' // lock untouched for 2 days
+  ];
+  for (const name of [...kept, ...deleted]) touch(path.join(dir, name), now - 2 * hour);
+  fs.utimesSync(path.join(dir, 'application.log.2026-12-07.gz.tmp'), (now - 48 * hour) / 1000, (now - 48 * hour) / 1000);
+  fs.utimesSync(path.join(dir, 'application.log'), new Date(2000, 0, 1) / 1000, new Date(2000, 0, 1) / 1000);
+
+  const errors = [];
+  const past = sweepLogFolder({ filename, days: 30, currentFile: filename + '.2026-12-10', now, onError: (err) => errors.push(err) });
+  assert.deepEqual(errors, []);
+  assert.deepEqual(past, [path.join(dir, 'application.log.2026-12-09')]);
+  assert.deepEqual(fs.readdirSync(dir).sort(), [...kept].sort());
+  // no retention configured: nothing expires, stale locks still go
+  touch(path.join(dir, 'application.log.2000-01-01'));
+  sweepLogFolder({ filename, days: null, currentFile: filename + '.2026-12-10', now });
+  assert.ok(fs.existsSync(path.join(dir, 'application.log.2000-01-01')));
+  // a missing folder is not an error
+  assert.deepEqual(sweepLogFolder({ filename: path.join(dir, 'gone', 'a.log'), days: 30, now, onError: (err) => errors.push(err) }), []);
+  assert.deepEqual(errors, []);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a level change keeps the audit file; the hash-named audits of dev-boiler <= 1.2.10 are removed', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'boiler-audit-'));
   const filename = path.join(dir, 'application.log');
-  const format = winston.format.combine(winston.format.timestamp(), winston.format.json());
-  const legacy = new winston.transports.DailyRotateFile({
-    filename: filename + '.%DATE%', datePattern: 'YYYY-MM-DD', zippedArchive: true, level: undefined, maxFiles: '30d', format
-  });
-  const current = createRotatedFileTransport({ filename, maxFiles: '30d', format });
-  assert.equal(current.logStream.auditLog.auditLog, legacy.logStream.auditLog.auditLog);
-  legacy.close();
-  current.close();
+  const legacy = path.join(dir, '.2f5ff3169d8290098f87050ef0b21dc737d2244d-audit.json');
+  const foreign = path.join(dir, '.' + 'a'.repeat(40) + '-audit.json');
+  const torn = path.join(dir, '.' + 'b'.repeat(40) + '-audit.json');
+  const entry = (name) => ({ date: 1, name, hash: 'x' });
+  fs.writeFileSync(legacy, JSON.stringify({ files: [entry('/app/logs/application.log.2026-12-08'), entry('/app/logs/application.log.2026-12-09')] }));
+  fs.writeFileSync(foreign, JSON.stringify({ files: [entry('/app/logs/other.log.2026-12-09')] }));
+  fs.writeFileSync(torn, '{"keep": {"days": tr');
+
+  const info = createRotatedFileTransport({ filename, level: 'info', maxFiles: '30d' });
+  await new Promise((resolve) => info.once('new', resolve));
+  const debug = createRotatedFileTransport({ filename, level: 'debug', maxFiles: '30d' });
+  await new Promise((resolve) => debug.once('new', resolve));
+  assert.equal(info.logStream.auditLog.auditLog, path.join(dir, '.application.log-audit.json'));
+  assert.equal(debug.logStream.auditLog.auditLog, info.logStream.auditLog.auditLog);
+  assert.equal(auditFilePath(filename), info.logStream.auditLog.auditLog);
+  assert.ok(!fs.existsSync(legacy), 'our legacy audit removed');
+  assert.ok(fs.existsSync(foreign), 'an audit of another file kept');
+  assert.ok(fs.existsSync(torn), 'an unreadable audit kept');
+  info.close();
+  debug.close();
   await new Promise((resolve) => setTimeout(resolve, 100));
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('at start, past files of the audit left plain are archived', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'boiler-sweep-'));
-  const filename = path.join(dir, 'app.log');
-  const first = createRotatedFileTransport({ filename, maxFiles: '30d', archiveDelayMs: 50 });
-  await new Promise((resolve) => first.once('new', resolve));
-  const auditPath = first.logStream.auditLog.auditLog;
-  first.close();
-  await new Promise((resolve) => setTimeout(resolve, 100));
-
-  const past = filename + '.2000-01-01';
+test('a torn audit file still yields retention and archiving, through the sweep', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'boiler-torn-'));
+  const filename = path.join(dir, 'application.log');
+  fs.writeFileSync(auditFilePath(filename), '{"keep": {"days": true, "amount": 30}, "files": [{"da');
+  const expired = filename + '.2000-01-01';
+  const past = filename + '.' + ymd(new Date(Date.now() - 2 * 24 * 60 * 60 * 1000));
+  fs.writeFileSync(expired, 'expired\n');
+  fs.writeFileSync(expired + '.gz', 'expired\n');
   fs.writeFileSync(past, 'old line\n');
-  const audit = JSON.parse(fs.readFileSync(auditPath, 'utf8'));
-  audit.files.unshift({ date: Date.now(), name: past, hash: 'x' });
-  fs.writeFileSync(auditPath, JSON.stringify(audit));
 
   const errors = [];
-  const second = createRotatedFileTransport({ filename, maxFiles: '30d', archiveDelayMs: 50, onError: (err) => errors.push(err) });
+  const transport = createRotatedFileTransport({ filename, maxFiles: '30d', archiveDelayMs: 50, onError: (err) => errors.push(err) });
+  assert.equal(transport.logStream.auditLog, null, 'file-stream-rotator gave up on the torn audit');
   await new Promise((resolve) => setTimeout(resolve, 400));
-  second.close();
+  transport.close();
   assert.deepEqual(errors, []);
-  assert.ok(!fs.existsSync(past), 'past plain file removed');
+  assert.ok(!fs.existsSync(expired) && !fs.existsSync(expired + '.gz'), 'expired files deleted');
+  assert.ok(!fs.existsSync(past), 'past plain file archived');
   assert.equal(zlib.gunzipSync(fs.readFileSync(past + '.gz')).toString(), 'old line\n');
+  assert.ok(fs.existsSync(filename + '.' + ymd(new Date())), 'current file kept');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('4 processes sweeping one folder at once: no crash, no error, same result', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'boiler-sweep4-'));
+  const filename = path.join(dir, 'application.log');
+  for (let i = 0; i < 300; i++) {
+    const name = filename + '.' + ymd(new Date(2020, 0, 1 + i));
+    touch(i % 2 ? name : name + '.gz');
+  }
+  const kept = ['application.log.2026-12-10', 'application.log.2026-12-09', 'application.log.2026-12-01.gz', 'application.log'];
+  for (const name of kept) touch(path.join(dir, name));
+
+  const startAt = Date.now() + 500;
+  const results = await Promise.all(Array.from({ length: 4 }, () => new Promise((resolve) => {
+    const child = fork(path.join(__dirname, 'fixtures', 'sweeper.js'), [filename, startAt, 30], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+    const result = { stderr: '', past: null };
+    child.stderr.on('data', (d) => { result.stderr += d; });
+    child.on('message', (m) => { result.past = m.past; });
+    child.on('exit', (code) => resolve({ ...result, code }));
+  })));
+  for (const r of results) {
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.stderr, '');
+    assert.equal(r.past, 1);
+  }
+  assert.deepEqual(fs.readdirSync(dir).sort(), kept.sort());
   fs.rmSync(dir, { recursive: true, force: true });
 });

@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.11
+
+- Log retention (`rotation.days`) no longer depends on the audit file alone. At start and at each new day, the log
+  folder is swept: dated files (`<path>.YYYY-MM-DD`, `.gz`, and `.gz.tmp` locks) older than `days` are deleted
+  whatever the audit says, and archive locks untouched for a day are removed. Two ways files were kept forever are
+  closed: a change of `logs:file:level` or of the path renamed the audit file (a hash of the options), orphaning every
+  file it tracked; and a torn write of the audit, which every process rewrites in place, left a process with no
+  retention for its lifetime. Undated files and other names are never touched.
+- The audit file is now `.<file name>-audit.json`, independent of the level. The hash-named audit files of earlier
+  versions are removed at start when every file they track belongs to this log.
+- At start, past files left plain are archived from a listing of the folder, not from the audit.
+- `object-hash` is no longer a direct dependency.
+
 ## 1.2.10
 
 - Daily log rotation is safe with several processes on one file (a cluster primary and its workers). Each process used
