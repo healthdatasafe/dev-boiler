@@ -4,7 +4,7 @@
  */
 const util = require('util');
 const winston = require('winston');
-require('winston-daily-rotate-file');
+const { createRotatedFileTransport } = require('./rotatedFileTransport');
 const debugModule = require('debug');
 const { redact, redactString } = require('dev-newrelic-scrub');
 let winstonInstance = null;
@@ -115,10 +115,8 @@ async function initLoggerWithConfig (config) {
 
     rootLogger.debug('File active: ' + logFile.path);
     if (logFile.rotation.isActive) {
-      const rotatedFiles = new winston.transports.DailyRotateFile({
-        filename: logFile.path + '.%DATE%',
-        datePattern: 'YYYY-MM-DD',
-        zippedArchive: true,
+      const rotatedFiles = createRotatedFileTransport({
+        filename: logFile.path,
         level: logFile.level,
         maxFiles: logFile.rotation.days ? logFile.rotation.days + 'd' : null,
         format: fileFormat

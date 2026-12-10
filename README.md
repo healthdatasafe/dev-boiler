@@ -173,7 +173,11 @@ logs: {
     },
     file: {
       active: true,
-      path: 'application.log'
+      path: 'application.log',
+      rotation: { // optional: one file a day, `<path>.YYYY-MM-DD`, gzipped once the day is over
+        isActive: true,
+        days: 30 // retention
+      }
     },
     custom: { 
       active: true,
@@ -182,6 +186,8 @@ logs: {
     }
   }
 ```
+
+Several processes may write the same rotated file (a cluster primary and its workers): each appends whole lines, and yesterday's file is gzipped by exactly one of them, a few seconds after the day changes, under a lock file (`<file>.gz.tmp`). A rotation error is printed to stderr, never thrown.
 
 ## TODO
 
