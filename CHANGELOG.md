@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.2.12
 
-- Security: js-yaml `^4.3.2` (fixes the open js-yaml advisories; config files are parsed with it). Lockfile updates
+- Security: js-yaml `^4.3.3` (4.3.2 and later fix the open js-yaml advisories; config files are parsed with it). Lockfile updates
   for the dev tools' brace-expansion, flatted, lodash, minimatch and picomatch.
 
 ## 1.2.11
