@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Security: js-yaml `^4.3.2` (fixes the open js-yaml advisories; config files are parsed with it). Lockfile updates
+  for the dev tools' brace-expansion, flatted, lodash, minimatch and picomatch.
+
 ## 1.2.11
 
 - Log retention (`rotation.days`) no longer depends on the audit file alone. At start and at each new day, the log
