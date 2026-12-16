@@ -39,5 +39,8 @@
   },
   "allowScripts": {
     "github:healthdatasafe/dev-newrelic-scrub": true
+  },
+  "overrides": {
+    "glob": "^14.0.6"
   }
 }
